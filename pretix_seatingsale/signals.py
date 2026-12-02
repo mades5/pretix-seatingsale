@@ -5,7 +5,7 @@ from django.template.loader import get_template
 from django.urls import resolve, reverse
 from django.utils.translation import gettext_lazy as _
 
-from pretix.base.models import SeatCategoryMapping
+from pretix.base.models import SeatCategoryMapping, Voucher
 from pretix.control.signals import nav_event, nav_organizer
 from pretix.presale.signals import render_seating_plan
 
@@ -120,10 +120,22 @@ def _available_seat_ids(event, subevent, sales_channel):
     )
 
 
+def _voucher_for_request(event, request, supplied_voucher=None):
+    """Return the active voucher used to render a voucher-aware seat map."""
+    voucher = supplied_voucher
+    code = request.GET.get("voucher")
+    if voucher is None and code:
+        voucher = Voucher.objects.filter(event=event, code__iexact=code.strip()).first()
+    if voucher is None or voucher.event_id != event.pk or not voucher.is_active():
+        return None
+    return voucher
+
+
 @receiver(render_seating_plan, dispatch_uid="seatingsale_render")
 def render_seating_plan_receiver(sender, request, **kwargs):
     event = sender
     subevent = kwargs.get("subevent")
+    voucher = _voucher_for_request(event, request, kwargs.get("voucher"))
     plan = _plan_for(event, subevent)
     if not plan:
         return ""
@@ -146,14 +158,24 @@ def render_seating_plan_receiver(sender, request, **kwargs):
         event=event, subevent=subevent
     ).select_related("product")
     cat_product = {}
+    cat_items = {}
+    voucher_matches_item = {}
     for m in maps:
         item = m.product
         if item is None:
             continue
+        cat_items[m.layout_category] = item
+        item_variations = list(item.variations.filter(active=True))
         variations = [
             {"id": v.pk, "name": str(v.value), "price": str(v.default_price)}
-            for v in item.variations.filter(active=True)
+            for v in item_variations
         ]
+        voucher_matches_item[m.layout_category] = bool(
+            voucher and (
+                any(voucher.applies_to(item, variation) for variation in item_variations)
+                if item.has_variations else voucher.applies_to(item)
+            )
+        )
         cat_product[m.layout_category] = {
             "item": item.pk,
             "item_name": str(item.name),
@@ -170,7 +192,16 @@ def render_seating_plan_receiver(sender, request, **kwargs):
         cat = guid_cat.get(s.seat_guid, "")
         used_categories.add(cat)
         prod = cat_product.get(cat)
-        available = bool(prod) and s.pk in available_seat_ids
+        item = cat_items.get(cat)
+        voucher_required = bool(item and (item.require_voucher or item.hide_without_voucher))
+        voucher_matches = bool(
+            voucher and item and voucher_matches_item.get(cat)
+            and (not voucher.subevent_id or voucher.subevent_id == getattr(subevent, "pk", None))
+            and (not voucher.seat_id or voucher.seat_id == s.pk)
+        )
+        available = bool(prod) and s.pk in available_seat_ids and (
+            not voucher_required or voucher_matches
+        )
         seats.append({
             "guid": s.seat_guid,
             "x": s.x or 0,
