@@ -1,6 +1,9 @@
 from django.urls import path
 
+from pretix.api.urls import event_router, subevent_router
+
 from . import views
+from .api import TepivoSeatViewSet
 
 urlpatterns = [
     path(
@@ -29,3 +32,7 @@ urlpatterns = [
         name="assign",
     ),
 ]
+
+# /api/v1/organizers/<organizer>/events/<event>/[subevents/<id>/]tepivo-seats/
+event_router.register(r"tepivo-seats", TepivoSeatViewSet, basename="tepivo-seats")
+subevent_router.register(r"tepivo-seats", TepivoSeatViewSet, basename="tepivo-seats")
